@@ -58,6 +58,14 @@
  *   gradient: true                # optional white backdrop (default true)
  *   max_width: 620                # optional px cap; 0 = no cap, fill the cell;
  *                                 # omitted = 620
+ *   row_span: 3                   # optional; how many tracks of the grid this
+ *                                 # card sits in its cell should take.  Only a
+ *                                 # *nested* `grid` card can express a ratio at
+ *                                 # all: it ignores `grid_options` on its
+ *                                 # children, so the span is written as real
+ *                                 # CSS `grid-column` on the cell instead.  The
+ *                                 # same value is restored whenever the card is
+ *                                 # not reclaiming the whole row.
  *   flow_speed: 1                 # optional multiplier for the flowing streak;
  *                                 # 0.5 = half speed (calmer), 2 = faster
  *   variant: inverter             # optional; 'inverter' draws the HiFlow
@@ -1687,20 +1695,45 @@ function _hmPowerFlowRegister() {
     }
 
     _syncRowSpan() {
-      if (!this._config || !this._config.alarm_entity) return;
+      if (!this._config) return;
       const cell = this._gridItem();
       if (!cell) return;
-      /* The dashboard's own inline style is the value to restore, so it is
-         captured once, before the first override.  Writing "" instead would
-         drop the cell back to a single column on a wide screen. */
-      if (this._rowSpanBase === undefined) this._rowSpanBase = cell.style.gridColumn || "";
+      /* The span this card occupies when it is *not* reclaiming the row.  Two
+         sources, in that order:
+
+         - `row_span` in the config, which the generator writes for a card that
+           lives in a nested `grid` card.  Such a grid ignores `grid_options` on
+           its children (measured: every child resolves to `grid-column: "1 / 1"`
+           whatever the config says), so a 3-of-4 split cannot be expressed
+           declaratively - but the config is still the place the ratio belongs,
+           and the browser honours the real CSS it is turned into here.
+         - the dashboard's own inline `grid-column`, for a card placed as a
+           plain sibling of a section, where `grid_options` *is* read and the
+           value to put back is the one the dashboard already wrote.
+
+         Captured once, before the first override.  Writing "" instead would drop
+         the cell back to a single column on a wide screen. */
+      if (this._rowSpanBase === undefined) {
+        const span = num(this._config.row_span);
+        this._rowSpanBase =
+          span >= 1 ? `span ${Math.round(span)}` : cell.style.gridColumn || "";
+      }
       this._rowSpanHidden = this._rowSpanWanted();
       if (this._rowSpanHidden) {
         if (cell.style.gridColumn !== "1 / -1") cell.style.gridColumn = "1 / -1";
-      } else if (cell.style.gridColumn === "1 / -1") {
-        /* Only undo an override this card made - on a narrow screen, or when
-           the dashboard has re-laid the row out itself, the restored value is
-           already whatever it should be. */
+      } else if (
+        cell.style.gridColumn !== this._rowSpanBase &&
+        /* Only ever write a value this card has a reason to own: either a base
+           it was configured with, or the override it applied itself.  A card
+           with neither - the storage schematic, say - must not clobber the
+           `grid-column` the dashboard wrote from its own `grid_options`. */
+        (this._rowSpanBase || cell.style.gridColumn === "1 / -1")
+      ) {
+        /* Restore the base whenever it is not already in place.  Comparing
+           against the base rather than against "1 / -1" is what lets the span
+           survive a dashboard that re-laid the row out itself - HA rewrites
+           inline styles when it re-renders the section, and the card then has to
+           put its own ratio back. */
         cell.style.gridColumn = this._rowSpanBase;
       }
     }
@@ -1891,6 +1924,10 @@ function _hmPowerFlowRegister() {
            keep the old SVG. */
         this._isInverterSystem(),
         this._productImage(), this._config.dim_when_idle,
+        /* The cell's own `grid-column` is written from this option, so changing
+           it has to re-run `updated()` even when nothing else did.  It is also
+           read back through `_rowSpanBase` below. */
+        num(this._config.row_span),
         /* Whether the inverter layout draws the 并网端口 node is a config
            decision, so toggling it has to rebuild the SVG.  The node is on
            unless it is explicitly disabled. */

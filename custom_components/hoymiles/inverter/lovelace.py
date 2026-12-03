@@ -385,8 +385,24 @@ _ROLE_SYSTEM_KEY = "g2_role_system_view"
 #                  the generator no longer writes ``show_switch``, and
 #                  :func:`_migrate_control_cards` drops the stale pin from a
 #                  stored card.
+#   42             the two "several cards on one row" layouts stop wrapping.
+#                  The System row (schematic 3/4 + two stacked tiles) and the
+#                  Device row (schematic + alarm list) were built as *siblings
+#                  of one grid section* with absolute spans of 36 + 12 and
+#                  24 + 24, on the assumption that a ``column_span: 4`` section
+#                  always lays out 48 tracks.  Measured on HA 2026.11.3, it lays
+#                  out 36 tracks at 1600/1400 px, 24 at 1200/800 px and 12 at
+#                  1000/900/700 px, so the second card of each pair overflowed
+#                  onto a row of its own at narrower widths - the 「自动换行」
+#                  defect the user reported.  Both rows are now a single nested
+#                  ``grid`` card (fixed track count at every width, hence no
+#                  wrapping) with the ratio carried as real CSS through the
+#                  power-flow card's new ``row_span`` option.  See
+#                  ``_ROW_TRACKS``, ``_with_row_span``,
+#                  :func:`_migrate_device_alarm_columns` and
+#                  :func:`_migrate_system_tile_stack`.
 _LAYOUT_KEY = "g2_layout"
-_LAYOUT_VERSION = 41
+_LAYOUT_VERSION = 42
 
 # The view titles an earlier release wrote.  Used together with the absence of
 # ``icon`` / ``max_columns`` as the fingerprint of an untouched old dashboard, so
@@ -415,34 +431,56 @@ _LEGACY_CHART_OPTIONS_TITLES: tuple[dict[str, str], ...] = (
     {"en": "More Curves", "zh": "更多曲线"},
 )
 
-# The two cards a micro inverter's Device view puts in its first row.  They are
-# *siblings in one grid section*, sized 24 + 24 columns: a grid section divides
-# itself into ``12 * column_span`` columns (``--base-column-count: 12`` in
-# ``hui-grid-section``), so a ``column_span: 4`` section owns 48 of them, and
-# 24 + 24 is an exact half-and-half split that stays on one row at every width.
-# The three shapes that do not work, for the record:
+# How the two "several cards on one row" layouts are shaped: the System view's
+# schematic beside the two stacked energy tiles (3:1) and the Device view's
+# schematic beside its alarm list (1:1).
 #
-#   * a nested ``grid`` card with ``columns: 2`` draws equal halves from the
-#     *card* width rather than the section's, so it cannot be combined with
-#     anything else and shrinks both children;
-#   * two sibling *sections* with ``column_span: 3`` / ``1`` do give a 3:1
-#     split, but the dashboard stacks sections once ``max_columns`` drops, so
-#     the pair broke onto two rows on a narrower window.
+# **Both rows are a single nested ``grid`` card, and the ratio is CSS.**
 #
-# Revision 6 used 9 + 3 and revision 7 used 27 + 9, both of them 3:1: a correct
-# ratio for a schematic that only had to share a row with a list which was
-# almost always empty.  Now that the list hides itself when the device is quiet
-# and the schematic takes the whole row in that case, the split only *exists*
-# while there is a fault to show - and then the vendor app's own page is a
-# half-and-half pair.
+# Every earlier revision sized these rows with ``grid_options: {columns: N}`` on
+# cards that were *siblings of one grid section*, on the assumption that a
+# ``column_span: 4`` section always lays out 48 tracks (``12 *
+# column_span``).  It does not.  Measured on HA 2026.11.3 by resizing the window
+# against a live dashboard, the very same section resolved to:
 #
-# Revision 18 wrote 18 / 18, which was the right *ratio* on the wrong *total*:
-# it summed to 36 of the section's 48 columns, so both cards measured 503 px
-# inside a 1354 px row and left a 348 px blank strip down the right-hand side.
-# 24 / 24 is the same halves of the row the section actually has.
-_FLOW_COLUMNS = 24
-_ALARM_COLUMNS = 24
-_SECTION_COLUMNS = 48
+#   * **36** tracks at 1600 px and 1400 px (``--column-count: 3``),
+#   * **24** tracks at 1200 px and 800 px (``--column-count: 2``),
+#   * **12** tracks at 1000 px, 900 px and 700 px (``--column-count: 1``).
+#
+# The dashboard widens a section to the whole view once it can no longer afford
+# ``max_columns`` of them, and the track count follows.  An absolute span is
+# therefore only correct at *some* widths: ``36 + 12`` needs 48 tracks and
+# ``24 + 24`` needs 48 tracks, so as soon as the section owns fewer, the second
+# card of the pair no longer fits beside the first and HA drops it onto a row of
+# its own - the 「自动换行」 the user reported, and no choice of numbers can fix
+# it, because the total itself moves.
+#
+# A *nested* ``grid`` card has no such problem: it lays out exactly ``columns``
+# tracks at every window size (measured 2 and 4 tracks unchanged from 420 px to
+# 1700 px), so a row inside one can never wrap.  What it does **not** do is read
+# ``grid_options`` on its children - every child takes one track - so the ratio
+# cannot be declared.  It is written as real CSS instead: the power-flow card
+# puts ``grid-column: span N`` on its own cell from the ``row_span`` option (see
+# ``_syncRowSpan`` in ``hoymiles-g2-power-flow.js``), which the browser honours
+# and which, unlike a config value, is genuine grid stretch.
+#
+# Measured result of the shapes below, on the real cards:
+#
+#   System row, ``columns: 4`` + flow ``span 3``: one row at 620 / 700 / 800 /
+#   900 / 1000 / 1200 / 1400 / 1700 px, the schematic taking three quarters of
+#   the row and the tiles the last quarter, at every one of them.
+#
+#   Device row, ``columns: 2``: one row at every width, and when the alarm card
+#   hides itself the schematic still reclaims the full row - its ``_syncRowSpan``
+#   writes ``1 / -1``, which now spans this two-track grid, measured working.
+#
+# The one thing that must not be reintroduced is a **section sibling** span for
+# either row.  Two sibling *sections* with ``column_span: 3`` / ``1`` do give the
+# 3:1 split, but the dashboard stacks sections once ``max_columns`` drops, so
+# the pair broke onto two rows on a narrower window as well.
+_ROW_TRACKS = 4
+_ROW_FLOW_SPAN = 3
+_PAIR_TRACKS = 2
 
 # The schematic's own drawing cap, in pixels.  The Device view's card is half a
 # wide row while a fault is listed beside it and the whole row when the list
@@ -456,43 +494,19 @@ _SECTION_COLUMNS = 48
 # never touched by the migrations.
 _DEVICE_FLOW_MAX_WIDTH = 0
 
-# The System tab's first row, in columns of the section it lives in: three
-# quarters for the schematic, one quarter for the two energy tiles stacked in
-# it.  The tiles lost their side-by-side arrangement in revision 27 - two
-# full-height cards for two numbers, arranged horizontally, spent a whole card
-# each on a column that could hold both - and the width they gave up went to the
-# drawing, whose cap is raised below to match.
+# The System tab's first row: the schematic on three quarters of the row, the
+# two energy tiles stacked on the fourth.  The tiles lost their side-by-side
+# arrangement in revision 27 - two full-height cards for two numbers, arranged
+# horizontally, spent a whole card each on a column that could hold both - and
+# the width they gave up went to the drawing, whose cap is raised below to match.
 #
-# These are the Device view's 24 / 24 mechanism, not tracks of a nested grid.
-# Revision 27 wrote the 3:1 ratio as ``_nested_grid(cards, 4)`` with
-# ``grid_options: {columns: 3}`` on the schematic and ``{columns: 1}`` on the
-# tile stack, which reads correctly and measures as a flat 1:1 on HA 2026.5.4:
-# ``hui-grid-card`` lays its children out with ``grid-column: auto`` and never
-# reads ``grid_options`` from them, so both cards took exactly one of its four
-# tracks.  A *section* does honour ``grid_options`` - ``_FLOW_COLUMNS`` /
-# ``_ALARM_COLUMNS`` below have relied on it since revision 18 - so the pair is
-# written as two plain siblings of one section instead.
-#
-# The two numbers must sum to ``12 * column_span`` = **48**, which is the track
-# count this section actually owns: measured live in the browser,
-# ``grid-template-columns`` on the section's container resolves to 48 tracks of
-# 25.28 px inside a 1590 px row.  Not 36 - an earlier note claimed 36 because it
-# had been measured on a window where the view only fit a ``column_span: 3``
-# layout, and that number was then mistaken for a constant.
-#
-# Revision 27 wrote 27 + 9 = 36 of those 48 and revision 31 "fixed" it the wrong
-# way by cutting to 18 + 6 = 24.  Both left the right-hand side of the row
-# blank - a quarter and a half respectively - which is exactly the void the user
-# kept pointing at.  Revision 33 writes 36 + 12 = 48: the full row, still the
-# same 3:1 ratio between schematic and tiles.
-#
-# Recorded for the future: shrinking this card is a *width* decision with a
-# height consequence (the SVG is ``width: 100%; height: auto``), so it can never
-# be done by lowering the track count below the row total without leaving a gap.
-# Shortening the drawing itself means changing its viewBox or its aspect - the
-# compact profile - not its cell.
-_SYSTEM_FLOW_COLUMNS = 36
-_SYSTEM_TILES_COLUMNS = 12
+# Revisions 27 through 41 wrote that 3:1 ratio as ``36 + 12`` of a 48-track
+# section.  That was the right ratio over the wrong mechanism: see
+# ``_ROW_TRACKS`` for the measurements showing the section's track count is
+# *not* 48 but 36, 24 or 12 depending on the window, which is what made the pair
+# wrap.  The row is now one ``_nested_grid`` card whose ``columns`` never moves,
+# with the ratio carried by the schematic's own ``row_span``.
+_SYSTEM_FLOW_MAX_WIDTH = 700
 # The drawing cap for that cell, in pixels.
 #
 # It used to be 700 px beside two half-width tiles, then 960 px once the tiles
@@ -1675,6 +1689,30 @@ async def async_sync_role(hass: HomeAssistant, dev_id: str, role: str | None) ->
         _LOGGER.debug("Could not sync the role of %s", dev_id, exc_info=True)
 
 
+def _normalise_stashed_system(config: dict[str, Any], dev_id: str) -> bool:
+    """Bring the hidden System view up to the current row shape; rev. 42.
+
+    While a unit reports ``slave`` its System view is not in ``views`` at all -
+    :func:`_async_sync_role` keeps it under ``_ROLE_SYSTEM_KEY``.  Every layout
+    migration in this module walks ``views``, so the stashed copy silently keeps
+    whatever row shape the release that hid it produced.  That is harmless right
+    up to the moment the unit reports a master role again, at which point the tab
+    comes back and, with the pre-rev.42 shape, wraps exactly like the defect this
+    revision fixes.
+
+    So the stash is passed through :func:`_migrate_system_tile_stack` - the same
+    function ``views`` goes through, so the two can never drift apart - wrapped
+    in a throwaway ``{"views": [stashed]}``.  Returns ``True`` when it was
+    rewritten, in which case the caller has to save.
+    """
+    stashed = config.get(_ROLE_SYSTEM_KEY)
+    if not isinstance(stashed, dict):
+        return False
+    if stashed.get("path") != "system":
+        return False
+    return _migrate_system_tile_stack({"views": [stashed]}, dev_id)
+
+
 async def _async_sync_role(
     hass: HomeAssistant,
     store: Any,
@@ -1723,7 +1761,17 @@ async def _async_sync_role(
 
     if role == ROLE_SLAVE:
         if isinstance(stashed, dict):
-            # Hidden by an earlier run; the tab is already gone.
+            # Hidden by an earlier run; the tab is already gone.  The stash is
+            # still brought up to date in place, because
+            # :func:`_async_upgrade_layout` only ever looks at ``views`` and the
+            # System view lives under this key while the unit is a slave.
+            if _normalise_stashed_system(config, dev_id):
+                try:
+                    await store.async_save(config)
+                except Exception:  # noqa: BLE001
+                    _LOGGER.debug(
+                        "Could not save dashboard %s", url_path, exc_info=True
+                    )
             _ROLE_APPLIED[url_path] = role
             return
         kept: list[Any] = []
@@ -1747,7 +1795,11 @@ async def _async_sync_role(
         if not isinstance(stashed, dict):
             _ROLE_APPLIED[url_path] = role
             return
-        updated = {**config, "views": [stashed, *views]}
+        # A stash written by an older release carries that release's row shape,
+        # so it is normalised before it goes back at the front of the list.
+        _normalise_stashed_system(config, dev_id)
+        restored = config.get(_ROLE_SYSTEM_KEY)
+        updated = {**config, "views": [restored, *views]}
         updated.pop(_ROLE_SYSTEM_KEY, None)
 
     try:
@@ -2124,13 +2176,15 @@ def _migrate_device_alarm_card(
                 continue
 
             changed = _narrow_flow(item) or changed
-            # A two-column grid already places cards side by side: the alarm
-            # card only has to be inserted next to the flow.
-            if container.get("columns") == 2:
+            # A ``grid`` card already places its children side by side whatever
+            # its ``columns`` value, so the alarm card only has to be inserted
+            # next to the flow; ``_migrate_device_alarm_columns`` normalises the
+            # track count to ``_PAIR_TRACKS`` afterwards.
+            if container.get("columns"):
                 cards.insert(index + 1, _alarm_card(dev_id, alarm_entity))
             else:
-                # A full-width section stacks its cards, so the pair has to be
-                # wrapped to end up beside each other.
+                # A section stacks its cards, so the pair has to be wrapped in a
+                # nested grid to end up beside each other.
                 cards[index] = _subgrid([item, _alarm_card(dev_id, alarm_entity)])
             changed = True
             return True
@@ -2158,40 +2212,35 @@ def _migrate_device_alarm_card(
 def _migrate_device_alarm_columns(
     config: dict[str, Any], dev_id: str, alarm_entity: str | None = None
 ) -> bool:
-    """Put the schematic and the alarms on one row as a 3:1 pair; revision 6.
+    """Put the schematic and the alarms on one wrapping-proof row; rev. 42.
 
-    Revision 5 placed the power flow and the alarm list inside a nested ``grid``
-    card with ``columns: 2``.  A nested grid only ever divides its row into
-    *equal* columns - measured on a live dashboard at 431 px + 431 px inside an
-    870 px row - which left the schematic too small to read, and it offers no
-    way to ask for anything else.
+    The row has been through four mechanisms and only the last one survives:
 
-    Revision 6 therefore makes the two cards *plain siblings of one grid
-    section*, sized 9 and 3.  A grid section subdivides itself into
-    ``12 * column_span`` columns (``--base-column-count: 12`` in
-    ``hui-grid-section``), so 9 + 3 is an exact 3:1 split that stays on a single
-    row at every width - unlike two sibling *sections*, which the dashboard
-    stacks once it drops its ``max_columns``.
-
-    Revision 7 keeps that shape but scales it up to the section's whole internal
-    grid: a section lays out ``12 * column_span`` columns, so a desktop section
-    owns 48 of them.  9 + 3 was 3:1 but filled only a quarter of the row and
-    left the schematic needlessly small, while 27 + 9 was the same 3:1 over a
-    larger share.  (That pair is kept here as history: it was still short of the
-    row's 48, which revision 33 fixes - see ``_SYSTEM_FLOW_COLUMNS``.)
-
-    Revision 18 keeps filling those 36 columns but splits them in half: once the
-    alarm list hides itself when the device is quiet, the pair only appears
-    while there really is a fault, and the vendor app lays that page out as two
-    equal halves.  18 + 18 is that page; the schematic reclaims the whole row on
-    its own when the list is gone (see ``_syncRowSpan`` in the card).
+    * **revision 5** - a nested ``grid`` card with ``columns: 2``.  Right
+      primitive, but at the time it was the only way to place two cards side by
+      side and it left the schematic too small to read, so...
+    * **revisions 6 / 7 / 18** - the two cards as *siblings of one section*,
+      sized 9 + 3, then 27 + 9, then 24 + 24.  A section subdivides itself into
+      ``12 * column_span`` columns, so those numbers were supposed to be exact
+      fractions of the row.  They are not: measured on HA 2026.11.3 the same
+      ``column_span: 4`` section lays out **36** tracks at 1600/1400 px, **24**
+      at 1200/800 px and **12** at 1000/900/700 px.  An absolute span therefore
+      overflows at some widths and HA drops the alarm card onto a row of its
+      own - the 「自动换行」 defect.  No pair of numbers can fix it, because the
+      total itself moves.
+    * **revision 42 (this one)** - back to a nested ``grid`` card, which keeps
+      exactly ``columns`` tracks at *every* window size (measured unchanged from
+      420 px to 1700 px), so the row can never wrap.  It gives each child one
+      track - which is precisely the 1:1 the vendor app draws - and it ignores
+      ``grid_options`` on them, so those are dropped here rather than left to
+      lie about a width they no longer control.
 
     The rewrite is canonical rather than incremental: the flow and the alarm are
-    located wherever an earlier revision left them (inside a nested grid, in a
-    section of its own, or already side by side) and the section is then
-    rewritten to the shape this revision wants.  A second run is therefore a
-    no-op.  A flow the user placed among cards of their own keeps its place and
-    is left alone.
+    located wherever an earlier revision left them (inside a nested grid, as
+    siblings of a section, or in a section of their own) and the section is then
+    rewritten to the one shape this revision wants.  A second run is a no-op.  A
+    flow the user placed among cards of their own keeps its place and is left
+    alone.
     """
     if not _is_inverter(dev_id):
         return False
@@ -2212,30 +2261,6 @@ def _migrate_device_alarm_columns(
     def _is_alarm(item: Any) -> bool:
         return isinstance(item, dict) and item.get("type") == ALARM_CARD
 
-    def _flatten(section: dict[str, Any]) -> None:
-        """Lift a nested grid's cards up into the section that held it."""
-        nonlocal changed
-        cards = section.get("cards")
-        if not isinstance(cards, list):
-            return
-        flat: list[Any] = []
-        lifted = False
-        for card in cards:
-            inner = card.get("cards") if isinstance(card, dict) else None
-            if (
-                isinstance(card, dict)
-                and card.get("type") == "grid"
-                and isinstance(inner, list)
-                and any(_is_flow(entry) or _is_alarm(entry) for entry in inner)
-            ):
-                flat.extend(inner)
-                lifted = True
-            else:
-                flat.append(card)
-        if lifted:
-            section["cards"] = flat
-            changed = True
-
     for view in views:
         if not isinstance(view, dict):
             continue
@@ -2243,14 +2268,20 @@ def _migrate_device_alarm_columns(
         if not isinstance(sections, list):
             continue
 
-        for section in sections:
-            if isinstance(section, dict):
-                _flatten(section)
-
         flow: Any = None
         flow_section: Any = None
+        # The list the flow currently sits in: either the section's own ``cards``
+        # (the rev.6-18 sibling form) or the ``cards`` of a nested grid inside it
+        # (the rev.5 and rev.42 forms).
+        flow_list: list[Any] | None = None
+        # The nested grid card around that list, when there is one.
+        flow_grid: Any = None
         alarm: Any = None
+        # The list the alarm card was found in, so it can be lifted out of a
+        # container an earlier revision left it in when the pair is rebuilt.
+        alarm_list: list[Any] | None = None
         alarm_only: list[dict[str, Any]] = []
+
         for section in sections:
             if not isinstance(section, dict):
                 continue
@@ -2259,20 +2290,47 @@ def _migrate_device_alarm_columns(
                 continue
             for card in cards:
                 if flow is None and _is_flow(card):
-                    flow, flow_section = card, section
-                elif alarm is None and _is_alarm(card):
-                    alarm = card
-            if cards and all(_is_alarm(card) for card in cards):
+                    flow, flow_section, flow_list = card, section, cards
+                elif (
+                    flow is None
+                    and isinstance(card, dict)
+                    and card.get("type") == "grid"
+                    and isinstance(card.get("cards"), list)
+                ):
+                    for entry in card["cards"]:
+                        if _is_flow(entry):
+                            flow = entry
+                            flow_section = section
+                            flow_list = card["cards"]
+                            flow_grid = card
+                            break
+                if alarm is None and _is_alarm(card):
+                    alarm, alarm_list = card, cards
+                elif isinstance(card, dict) and card.get("type") == "grid":
+                    for entry in card.get("cards") or []:
+                        if alarm is None and _is_alarm(entry):
+                            alarm, alarm_list = entry, card["cards"]
+            if cards and all(
+                _is_alarm(card)
+                or (
+                    isinstance(card, dict)
+                    and card.get("type") == "grid"
+                    and card.get("cards")
+                    and all(_is_alarm(entry) for entry in card["cards"])
+                )
+                for card in cards
+            ):
                 alarm_only.append(section)
 
-        if flow is None or not isinstance(flow_section, dict):
+        if flow is None or not isinstance(flow_section, dict) or flow_list is None:
             continue
 
+        # A flow the user placed among cards of their own keeps its position.
         section_cards = flow_section.get("cards")
         if not isinstance(section_cards, list):
             continue
-        # A flow the user placed among cards of their own keeps its position.
-        if any(not (_is_flow(card) or _is_alarm(card)) for card in section_cards):
+        companions = flow_grid["cards"] if flow_grid is not None else section_cards
+        if any(not (_is_flow(card) or _is_alarm(card)) for card in companions):
             continue
 
         if alarm is None:
@@ -2299,17 +2357,23 @@ def _migrate_device_alarm_columns(
         if flow.get("max_width") in (380, 640, 700, 1100):
             flow["max_width"] = _DEVICE_FLOW_MAX_WIDTH
             changed = True
-        # Both cards are now sized in columns of the shared section.
-        if flow.get("grid_options") != {"columns": _FLOW_COLUMNS}:
-            flow["grid_options"] = {"columns": _FLOW_COLUMNS}
+
+        # The nested grid gives each child exactly one of its tracks, so a
+        # per-card ``grid_options`` is dead weight from here on - and worse, a
+        # misleading record of a width nothing reads.  Dropping it is also what
+        # makes a second run compare equal.
+        if flow.pop("grid_options", None) is not None:
             changed = True
-        if alarm.get("grid_options") != {"columns": _ALARM_COLUMNS}:
-            alarm["grid_options"] = {"columns": _ALARM_COLUMNS}
+        if alarm.pop("grid_options", None) is not None:
+            changed = True
+        # Symmetrically, ``row_span`` belongs to the ratio rows only; the Device
+        # pair is 1:1, which is what a nested grid does by default.
+        if flow.pop("row_span", None) is not None:
             changed = True
 
         # Revision 15 stops reserving a quarter of the row for a list that is
         # empty most of the time: the alarm card hides itself and the schematic
-        # widens over the freed columns, so it must be able to count what it is
+        # widens over the freed track, so it must be able to count what it is
         # hiding.  Both keys are written only when absent or wrong, which keeps
         # a second run a no-op.
         if alarm.get("only_when_alarm") is not True:
@@ -2324,9 +2388,37 @@ def _migrate_device_alarm_columns(
             flow.pop("alarm_entity", None)
             changed = True
 
-        wanted = [flow, alarm]
-        if section_cards != wanted:
-            flow_section["cards"] = wanted
+        # Revision 42: the pair is the ``cards`` of one nested grid card, which
+        # is what keeps them on a single row at every width.  Written as a whole
+        # so that an upgrader coming from the sibling form (the two cards loose
+        # in the section) and one coming from an already-rewritten dashboard
+        # both end up byte-for-byte identical.
+        pair = _nested_grid([flow, alarm], _PAIR_TRACKS)
+        # An alarm card found in a list the pair does not own is lifted out of
+        # it, so the pair is the only place it exists.
+        if alarm_list is not None and alarm_list is not flow_list:
+            for index, entry in enumerate(alarm_list):
+                if entry is alarm:
+                    del alarm_list[index]
+                    changed = True
+                    break
+        if flow_grid is not None:
+            # An existing grid keeps its identity but is normalised to the one
+            # shape this revision uses: two tracks, square off, full section.
+            if flow_grid.get("cards") != [flow, alarm]:
+                flow_grid["cards"] = [flow, alarm]
+                changed = True
+            if flow_grid.get("columns") != _PAIR_TRACKS:
+                flow_grid["columns"] = _PAIR_TRACKS
+                changed = True
+            if flow_grid.get("square") is not False:
+                flow_grid["square"] = False
+                changed = True
+            if flow_grid.get("grid_options") != {"columns": "full"}:
+                flow_grid["grid_options"] = {"columns": "full"}
+                changed = True
+        elif section_cards != [pair]:
+            flow_section["cards"] = [pair]
             changed = True
         # The pair lives in the full-width section the row has always used.
         if flow_section.get("column_span", 4) != 4:
@@ -2652,32 +2744,38 @@ def _migrate_plant_energy_total(config: dict[str, Any], dev_id: str) -> bool:
 
 
 def _migrate_system_tile_stack(config: dict[str, Any], dev_id: str) -> bool:
-    """Restack the System tab's two energy tiles and widen the schematic; rev. 27.
+    """Keep the System tab's schematic and two energy tiles on one row; rev. 42.
 
-    Before revision 27 the row was ``_subgrid([flow, _subgrid([today, total])])``
-    - a two-track grid whose right track held a second two-track grid.  Two full
-    tiles placed side by side therefore cost a whole card height each on a
-    column that had room for both, and the schematic was left with half the row
-    and a 700 px cap.
+    The *content* of the row has not changed since revision 27 and must not:
+    the schematic on three quarters, 今日发电 above 总发电量 stacked on the fourth,
+    each tile one line tall (``compact: true``).  Before revision 27 the row was
+    ``_subgrid([flow, _subgrid([today, total])])``, which spent a whole card
+    height on each of two numbers sitting side by side on a track that could
+    hold both, and left the schematic half the row and a 700 px cap.
 
-    Revision 27 tells the same two numbers in one quarter of the row instead:
-    the schematic on three quarters, the two tiles stacked on the fourth, each
-    read as one line (``compact: true``).  The drawing's cap follows to
-    ``_SYSTEM_FLOW_MAX_WIDTH``.
+    What changes here is the *mechanism*, for the third and final time:
 
-    Revision 27 first wrote that 3:1 ratio as tracks of a *nested* grid, which
-    HA 2026.5.4 does not honour - ``hui-grid-card`` gives every child one track
-    and ignores ``grid_options`` on them, so the two cards measured a flat 1:1.
-    The pair is now two plain siblings of the section, split 36 + 12 of its 48
-    columns, which is the mechanism the Device view has used since revision 18.
-    Both the rev.26 shape and the rev.27 nested-grid shape are recognised here;
-    a dashboard already rewritten to the sibling form is left alone.
+    * **revision 27** wrote the 3:1 split as ``grid_options: {columns: 3}`` /
+      ``{columns: 1}`` on the children of a nested grid.  ``hui-grid-card``
+      never reads that, so both cards took one track and the row measured a flat
+      1:1.
+    * **revisions 27-41** moved the pair out to be *siblings of the section*,
+      sized 36 + 12 of what was believed to be its 48 tracks.  The 48 is not a
+      constant: the same section lays out 36 tracks at 1600/1400 px, 24 at
+      1200/800 px and 12 at 1000/900/700 px (measured on HA 2026.11.3), so the
+      tiles overflowed onto a second row as soon as the window narrowed - the
+      「自动换行」 defect.  See ``_ROW_TRACKS``.
+    * **revision 42** puts the row back inside one nested grid card, whose track
+      count is fixed at every width, and carries the ratio as CSS instead: the
+      schematic's ``row_span: 3`` sets a real ``grid-column`` on its cell (see
+      ``_with_row_span`` and ``_syncRowSpan`` in the card).
 
-    The rewrite is recognised by the *shape* it is replacing - a nested grid
-    holding exactly the two energy gauges, either beside the schematic or
-    wrapping it too - and not by the card ids alone, so a user who rearranged
-    the row keeps their arrangement.  A dashboard that is not shaped that way is
-    left untouched and the function returns ``False``.
+    The rewrite is recognised by the *shape* it is replacing and not by the card
+    ids alone, so a user who rearranged the row keeps their arrangement: the row
+    is either two loose siblings of a section (the old form) or one nested grid
+    holding the schematic and a stack of exactly the two energy gauges.  Both
+    are normalised to the latter.  Anything else is left untouched and the
+    function returns ``False``.
 
     Revision 30 makes the pair test tolerant of the two things that kept this
     from ever firing on a real installation: the ``_2`` Home Assistant appends
@@ -2687,18 +2785,11 @@ def _migrate_system_tile_stack(config: dict[str, Any], dev_id: str) -> bool:
     (``system_pv_energy_today`` / ``pv_energy_total``) count, so the row is
     restacked whether or not the earlier migrations have already re-pointed it.
 
-    Revision 31 kept the pair but re-spanned it to two thirds of the row
-    (18 + 6).  Revision 32 reverted that to 27 + 9, and revision 33 widened it
-    again to 36 + 12: the section owns 48 tracks (``12 * column_span``, measured
-    live), so 27 + 9 filled only three quarters of the row and left a blank
-    strip down the right-hand side - the very defect revision 31 was trying to
-    trade away.  36 + 12 is the whole row at the same 3:1 ratio.  Note that the
-    span is rewritten in the sibling branch as well - the same ``_span`` calls
-    run for all three recognised shapes - which is what lets a pure width change
-    reach a dashboard that revision 29 had already restacked.  That is why this
-    function compares nothing about the stored ``grid_options``: it always
-    rewrites them from the constants, so bumping ``_LAYOUT_VERSION`` is enough
-    to apply a new width.
+    The tile stack is rebuilt through ``_vstack``, and the schematic's width cap
+    is rewritten from ``_SYSTEM_FLOW_MAX_WIDTH`` unconditionally, which is what
+    lets a pure width change reach a dashboard an earlier revision already
+    restacked - no comparison against the stored value is needed, and bumping
+    ``_LAYOUT_VERSION`` is enough to apply one.
     """
     if not _is_inverter(dev_id):
         return False
@@ -2750,25 +2841,29 @@ def _migrate_system_tile_stack(config: dict[str, Any], dev_id: str) -> bool:
             for index in range(len(cards)):
                 flow: dict[str, Any] | None = None
                 tiles: list[dict[str, Any]] | None = None
-                # ``flatten`` is True for the two older shapes, where the row is
-                # wrapped in a nested grid that has to go away.
-                flatten = False
+                # True for the pre-rev.42 sibling form, where the two cards have
+                # to be collapsed into one nested grid instead of normalised in
+                # place.
+                collapse = False
 
                 outer = cards[index]
                 nxt = cards[index + 1] if index + 1 < len(cards) else None
 
                 if _is_flow(outer) and isinstance(nxt, dict) and nxt.get("type") == "grid":
-                    # Already the sibling form (what this function now writes):
-                    # the schematic and the tile stack are two cards of the
-                    # section.  Only the drawing cap can still need fixing.
+                    # The pre-rev.42 sibling form: the schematic and the tile
+                    # stack are two cards of the section.  They are collapsed
+                    # into one nested grid below, because two absolute spans
+                    # wrap once the section's track count drops.
                     if _is_tile_pair(nxt.get("cards")):
                         flow, tiles = outer, nxt["cards"]
+                        collapse = True
                 elif isinstance(outer, dict) and outer.get("type") == "grid":
-                    # Revisions 26 and 27 both wrapped the row in a nested grid:
-                    # ``[flow, <grid holding the two tiles>]``.  They differed
-                    # only in that grid's ``columns`` and in the ``grid_options``
-                    # the children carried - neither of which is read by a
-                    # nested ``hui-grid-card`` anyway.
+                    # Revisions 26 and 27 wrapped the row in a nested grid
+                    # ``[flow, <grid holding the two tiles>]``; revision 42
+                    # writes the same two children again.  In the rev.42 shape
+                    # the tile stack is the ``_vstack`` written below, which is
+                    # a one-track grid, so accept it here as well and let the
+                    # rewrite be idempotent.
                     inner = outer.get("cards")
                     if isinstance(inner, list) and len(inner) == 2:
                         first, second = inner
@@ -2779,27 +2874,38 @@ def _migrate_system_tile_stack(config: dict[str, Any], dev_id: str) -> bool:
                             and _is_tile_pair(second.get("cards"))
                         ):
                             flow, tiles = first, second["cards"]
-                            flatten = True
 
                 if flow is None or tiles is None:
                     continue
 
-                flow.pop("grid_options", None)
-                flow["max_width"] = _SYSTEM_FLOW_MAX_WIDTH
+                # The ratio is carried by the schematic's own span now, and the
+                # nested grid's track count is what it is - so a leftover
+                # section-level ``grid_options`` would only misdescribe it.
+                touched = flow.pop("grid_options", None) is not None
+                if flow.get("max_width") != _SYSTEM_FLOW_MAX_WIDTH:
+                    flow["max_width"] = _SYSTEM_FLOW_MAX_WIDTH
+                    touched = True
+                if flow.get("row_span") != _ROW_FLOW_SPAN:
+                    flow["row_span"] = _ROW_FLOW_SPAN
+                    touched = True
                 for tile in tiles:
                     # ``show_arc`` is left in place: a compact tile never draws
                     # the dial anyway, and keeping it means turning ``compact``
                     # back off restores the tile exactly as it was.
-                    tile["compact"] = True
+                    if tile.get("compact") is not True:
+                        tile["compact"] = True
+                        touched = True
 
-                flow = _span(flow, _SYSTEM_FLOW_COLUMNS)
-                stack = _span(_vstack(tiles), _SYSTEM_TILES_COLUMNS)
-                if flatten:
-                    cards[index : index + 1] = [flow, stack]
+                wanted = _nested_grid([flow, _vstack(tiles)], _ROW_TRACKS)
+                if collapse:
+                    cards[index : index + 2] = [wanted]
+                    changed = True
                 else:
-                    cards[index] = flow
-                    cards[index + 1] = stack
-                changed = True
+                    if cards[index] != wanted:
+                        cards[index] = wanted
+                        changed = True
+                    elif touched:
+                        changed = True
                 break
 
     return changed
@@ -3850,12 +3956,16 @@ def _nested_grid(cards: list[dict[str, Any]], columns: int = 2) -> dict[str, Any
     ``columns`` is the assumption a card makes about the cell it is placed in,
     and the cards that say nothing take the first free cell in order.
 
-    Note that HA 2026.5.4's ``hui-grid-card`` does **not** read
-    ``grid_options: {columns: N}`` on its children: every child takes exactly one
-    track, so a nested grid cannot express "this one is 3/4 wide and those are
-    1/4".  Use a plain sibling pair of a *section* for that (see
-    ``_SYSTEM_FLOW_COLUMNS``); a nested grid is only good for an even split or a
-    stack.
+    This is the primitive for "several cards on one row, shrinking with the
+    page".  ``hui-grid-card`` lays out exactly ``columns`` tracks at every window
+    size - measured 2 and 4 tracks unchanged from 420 px to 1700 px - so a row
+    inside one can never wrap, whereas a *section*'s track count moves between
+    12, 24 and 36 as the window narrows (see ``_ROW_TRACKS``).
+
+    What it does not do is read ``grid_options: {columns: N}`` on its children:
+    every child takes exactly one track, so a 3:1 split cannot be declared here.
+    It is written as CSS instead, via the power-flow card's ``row_span`` option,
+    which sets a real ``grid-column`` on the cell.
     """
     return {
         "type": "grid",
@@ -3877,15 +3987,33 @@ def _vstack(cards: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def _span(card: dict[str, Any], columns: int) -> dict[str, Any]:
-    """Mark a card as spanning ``columns`` columns of its parent.
+    """Mark a card as spanning ``columns`` columns of its parent section.
 
     Only meaningful for a card that is a direct child of a *section*, whose
-    width is ``12 * column_span`` columns (48 for the default ``column_span: 4``).
-    A nested ``grid`` card ignores this on its children - see
-    :func:`_nested_grid`.
+    width is ``12 * column_span`` columns - and even there the total is not
+    stable: the section owns 36, 24 or 12 tracks depending on the window, so a
+    span that must not wrap has to go through :func:`_with_row_span` inside a
+    :func:`_nested_grid` instead.  A nested ``grid`` card ignores this on its
+    children.
     """
     out = dict(card)
     out["grid_options"] = {"columns": columns}
+    return out
+
+
+def _with_row_span(card: dict[str, Any], tracks: int) -> dict[str, Any]:
+    """Mark a card as taking ``tracks`` tracks of the nested grid it lives in.
+
+    This is the width *ratio* of a row, and it is the only way to express one:
+    a nested ``grid`` card gives every child exactly one track and ignores
+    ``grid_options``, but the card itself can set a real ``grid-column`` on its
+    own cell.  ``row_span`` is that option - read by ``_syncRowSpan`` in
+    ``hoymiles-g2-power-flow.js``, which also restores it after the card has
+    temporarily claimed the whole row (``1 / -1``) because the alarm list beside
+    it hid itself.
+    """
+    out = dict(card)
+    out["row_span"] = tracks
     return out
 
 
@@ -4444,54 +4572,57 @@ def _build_inverter_views(
         "system",
         "System",
         [
-            # One row of the section's columns: the schematic takes three
-            # quarters of it, the two energy tiles the remaining quarter,
-            # stacked one above the other.  They used to sit side by side beside
-            # the drawing, which made each of them a full-height card for one
-            # number and left the schematic no wider than 700 px.  Restacked
-            # and half as tall, the two tiles are read top to bottom - today
-            # first, lifetime under it - and the space they gave up went to the
-            # drawing.
+            # One row: the schematic takes three quarters of it, the two energy
+            # tiles the remaining quarter, stacked one above the other.  They
+            # used to sit side by side beside the drawing, which made each of
+            # them a full-height card for one number and left the schematic no
+            # wider than 700 px.  Restacked and half as tall, the two tiles are
+            # read top to bottom - today first, lifetime under it - and the
+            # space they gave up went to the drawing.
             #
-            # Both cards are plain siblings of one grid section, not children of
-            # a nested ``grid`` card: a ``hui-grid-card`` ignores ``grid_options``
-            # on its children (they all take one track, hence a flat 1:1 split
-            # when revision 27 wrote four), while a *section* honours it exactly.
-            # See ``_SYSTEM_FLOW_COLUMNS``.
+            # The row is **one nested grid card**, not two siblings of the
+            # section, and the ratio is the schematic's own ``row_span``.  Both
+            # halves of that are load-bearing: a section's track count moves
+            # with the window (36 / 24 / 12 measured), so absolute sibling spans
+            # wrapped the tiles onto a second row; and a nested grid ignores
+            # ``grid_options`` on its children, so ``row_span`` is what actually
+            # produces the 3:1 CSS split.  See ``_ROW_TRACKS``.
             _grid(
                 [
-                    _span(power_flow, _SYSTEM_FLOW_COLUMNS),
-                    _span(
-                        _vstack(
-                            [
-                                # The installation's yield, not this unit's.
-                                # Every HiFlow reports ``pvs[].ed`` for
-                                # itself and the protocol never adds them up
-                                # (measured 387 / 148 / 613 Wh on three units
-                                # of one installation), so the System tab -
-                                # which describes the installation - reads the
-                                # aggregated entity instead of the per-unit
-                                # one.  The Device tab keeps
-                                # ``system_pv_energy_today``, because that tab
-                                # is about this unit.
-                                _gauge(
-                                    dev_id,
-                                    "plant_pv_energy_today",
-                                    _t("PV Today", "今日发电"),
-                                    "Wh",
-                                    max=2000,
-                                    decimals=0,
-                                    icon="panel",
-                                    show_arc=False,
-                                    compact=True,
-                                    hass=hass,
-                                ),
-                                _energy_total_gauge(
-                                    dev_id, compact=True, hass=hass
-                                ),
-                            ]
-                        ),
-                        _SYSTEM_TILES_COLUMNS,
+                    _nested_grid(
+                        [
+                            _with_row_span(power_flow, _ROW_FLOW_SPAN),
+                            _vstack(
+                                [
+                                    # The installation's yield, not this unit's.
+                                    # Every HiFlow reports ``pvs[].ed`` for
+                                    # itself and the protocol never adds them up
+                                    # (measured 387 / 148 / 613 Wh on three units
+                                    # of one installation), so the System tab -
+                                    # which describes the installation - reads the
+                                    # aggregated entity instead of the per-unit
+                                    # one.  The Device tab keeps
+                                    # ``system_pv_energy_today``, because that tab
+                                    # is about this unit.
+                                    _gauge(
+                                        dev_id,
+                                        "plant_pv_energy_today",
+                                        _t("PV Today", "今日发电"),
+                                        "Wh",
+                                        max=2000,
+                                        decimals=0,
+                                        icon="panel",
+                                        show_arc=False,
+                                        compact=True,
+                                        hass=hass,
+                                    ),
+                                    _energy_total_gauge(
+                                        dev_id, compact=True, hass=hass
+                                    ),
+                                ]
+                            ),
+                        ],
+                        _ROW_TRACKS,
                     ),
                 ]
             ),
@@ -4593,29 +4724,39 @@ def _build_inverter_views(
         "device",
         "Device",
         [
-            # One row, filled edge to edge: half the section's 48 columns of
-            # schematic and half of faults.  Both cards are siblings in a single
-            # grid section - a nested ``grid`` card would also give equal halves
-            # but cannot be collapsed later, and two sibling sections would
-            # stack once the dashboard drops ``max_columns``.  The alarm card
-            # hides itself while the device is quiet, and the schematic then
-            # widens over the freed columns by itself (``_syncRowSpan``).
+            # One row, filled edge to edge: half the row of schematic and half of
+            # faults.  The two cards are children of **one nested grid card**,
+            # not siblings of the section, so the row can never wrap: a nested
+            # grid keeps exactly two tracks at every window size, while a
+            # section's 48 can drop to 24 or 12 and push the alarm card onto a
+            # second row (see ``_ROW_TRACKS``).  The alarm card hides itself
+            # while the device is quiet, and the schematic then widens over the
+            # freed track by itself (``_syncRowSpan`` writes ``1 / -1``).
             _grid(
                 [
-                    {
-                        **power_flow,
-                        "variant": "inverter",
-                        "pv_count": ports,
-                        "max_width": _DEVICE_FLOW_MAX_WIDTH,
-                        "grid_options": {"columns": _FLOW_COLUMNS},
-                        # The alarm list beside this card hides itself when the
-                        # device is quiet, so the badge in the schematic corner
-                        # is the only remaining indication of health.  It needs
-                        # the sensor to count with; without it the badge is
-                        # simply omitted.
-                        **({"alarm_entity": alarm_entity} if alarm_entity else {}),
-                    },
-                    {**_alarm_card(dev_id, alarm_entity), "grid_options": {"columns": _ALARM_COLUMNS}},
+                    _nested_grid(
+                        [
+                            {
+                                **power_flow,
+                                "variant": "inverter",
+                                "pv_count": ports,
+                                "max_width": _DEVICE_FLOW_MAX_WIDTH,
+                                # The alarm list beside this card hides itself
+                                # when the device is quiet, so the badge in the
+                                # schematic corner is the only remaining
+                                # indication of health.  It needs the sensor to
+                                # count with; without it the badge is simply
+                                # omitted.
+                                **(
+                                    {"alarm_entity": alarm_entity}
+                                    if alarm_entity
+                                    else {}
+                                ),
+                            },
+                            _alarm_card(dev_id, alarm_entity),
+                        ],
+                        _PAIR_TRACKS,
+                    ),
                 ]
             ),
             _grid(
