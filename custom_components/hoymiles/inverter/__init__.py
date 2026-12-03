@@ -264,12 +264,32 @@ def _async_track_role(
     raise inside a coordinator callback, which would be logged against the
     integration on every single MQTT message.
     """
-    last: list[Any] = [coordinator.role]
+    # ``_UNSEEN`` marks "no role has been applied yet", and it is deliberately
+    # *not* seeded with ``coordinator.role``.  Seeding it with the current value
+    # loses the only notification that matters when the role is already known at
+    # registration time: ``event/state`` is retained, so the broker may replay
+    # it while ``async_ensure_dashboard`` is still awaiting, and the role the
+    # dashboard was built with was the ``None`` captured *before* that replay.
+    # The listener would then start at ``slave``, never observe a change, and
+    # never hide the System view - which is exactly what happened on a unit
+    # joined to a storage master, where the extra traffic made the replay land
+    # inside that window every time.
+    #
+    # With the sentinel, the first role the coordinator can name is always
+    # applied, whatever its value and however it arrived.  ``None`` (still not
+    # heard from) is applied too and is a no-op inside ``_async_sync_role``, so
+    # a later real value still counts as one more change.
+    _UNSEEN: Any = object()
+    last: list[Any] = [_UNSEEN]
 
     @callback
     def _apply() -> None:
         try:
             role = coordinator.role
+            if role is None and last[0] is _UNSEEN:
+                # Nothing heard from yet.  Stay unseen rather than recording
+                # ``None``, so the first real value is still a change.
+                return
             if role == last[0]:
                 return
             last[0] = role
@@ -282,6 +302,10 @@ def _async_track_role(
             _LOGGER.debug("Role listener failed for %s", dev_id, exc_info=True)
 
     entry.async_on_unload(coordinator.async_add_listener(_apply))
+    # The role may already be known - it usually is, because ``event/state`` is
+    # retained - and in that case no listener ever fires for it.  Apply the
+    # current value once, now, so the gate is correct on the first setup too.
+    _apply()
 
 
 async def async_unload_inverter_entry(
