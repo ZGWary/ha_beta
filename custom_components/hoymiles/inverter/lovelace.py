@@ -402,7 +402,7 @@ _ROLE_SYSTEM_KEY = "g2_role_system_view"
 #                  :func:`_migrate_device_alarm_columns` and
 #                  :func:`_migrate_system_tile_stack`.
 _LAYOUT_KEY = "g2_layout"
-_LAYOUT_VERSION = 42
+_LAYOUT_VERSION = 43
 
 # The view titles an earlier release wrote.  Used together with the absence of
 # ``icon`` / ``max_columns`` as the fingerprint of an untouched old dashboard, so
@@ -2000,6 +2000,13 @@ def _migrate_control_cards(config: dict[str, Any], dev_id: str) -> bool:
         if card.get("show_switch") is False:
             card.pop("show_switch", None)
             changed = True
+        # The 「维护」 rows are pinned off too (see ``_LAYOUT_VERSION`` 43).  They
+        # are written only where still absent, so a dashboard that deliberately
+        # re-enabled one keeps it.
+        for key in ("show_reboot", "show_factory_reset", "show_ble_pin_reset"):
+            if key not in card:
+                card[key] = False
+                changed = True
 
     return changed
 
@@ -4839,6 +4846,26 @@ def _build_inverter_views(
                             # entity being absent, so a registry row left over
                             # from an older build cannot bring the button back.
                             "show_tou": False,
+                            # The three 「维护」 rows - 重启设备 / 恢复出厂 /
+                            # 重置蓝牙PIN码 - are pinned off for the same reason
+                            # and one more: this integration has no `button`
+                            # platform at all (`const.PLATFORMS`), so a `button`
+                            # entity on this page can only ever be Home
+                            # Assistant's MQTT integration replaying a retained
+                            # discovery config. The control card decided those
+                            # rows by asking whether such an entity existed,
+                            # which made a zombie config from an earlier
+                            # connection enough to render them permanently.
+                            #
+                            # `discovery_override` now deletes those configs on
+                            # sight, so the registry rows disappear on the next
+                            # restart. These pins are the second layer: even if a
+                            # future firmware starts re-declaring the objects,
+                            # the page stays clean because the decision no longer
+                            # depends on what the broker happens to hold.
+                            "show_reboot": False,
+                            "show_factory_reset": False,
+                            "show_ble_pin_reset": False,
                             # The power switch is the on/off control of the unit
                             # and is generated normally: a grid-tied micro
                             # inverter declares `switch_ctrl` too, and rev. 40 -

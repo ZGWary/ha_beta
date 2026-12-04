@@ -94,6 +94,19 @@ REGION_CHOICES: Final = (
 
 PLATFORMS: Final = ["sensor", "binary_sensor", "number"]
 
+# Family prefixes a serial body can be registered under.
+#
+# ``dev_id`` is ``<prefix>-<SN>`` and the prefix is a **client** setting, not a
+# hardware fact, so the same physical unit can end up with retained discovery
+# configs under more than one of these.  Measured: a micro inverter whose entry
+# says ``MSA-4162A0211FDE`` also carried a complete ``RMI-4162A0211FDE`` set on
+# the broker (``switch``, ``attributes``, ``event/state`` and all three
+# ``button`` objects), which recreated four dead entities on every start.
+#
+# ``discovery_override._legacy_node_ids`` derives the variants from this table,
+# matching on the **serial body** only, so it can never reach another device.
+NODE_PREFIXES: Final = ("RMI", "MSA", "MI")
+
 # ---------------------------------------------------------------------------
 # Topic templates (device -> HA state, HA -> device command)
 # ---------------------------------------------------------------------------

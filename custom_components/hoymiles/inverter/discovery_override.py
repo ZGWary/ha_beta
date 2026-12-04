@@ -86,6 +86,7 @@ from .const import (
     DISCOVERY_PREFIX,
     FIRMWARE_DISCOVERY_TOPICS,
     LEGACY_DISCOVERY_OBJECTS,
+    NODE_PREFIXES,
     PAYLOAD_AVAILABLE,
     PAYLOAD_NOT_AVAILABLE,
     T_AVAILABILITY,
@@ -108,7 +109,7 @@ _LOGGER = logging.getLogger(__name__)
 # The keep-set this delay protects is measured from a full round trip later than
 # it used to be, and a hand-over (the device reconnecting) already restarts the
 # pass, so waiting longer only costs latency on the very first agreement.
-PRUNE_DELAY_SECONDS: float = 60.0
+PRUNE_DELAY_SECONDS: float = 20.0
 
 # How long the echo of our own discovery publish is expected to come back.  The
 # broker delivers it within milliseconds, but the publish is fire-and-forget, so
@@ -228,7 +229,7 @@ def _managed_patches(dev_id: str) -> dict[str, PatchFn]:
 def _removed_objects(dev_id: str) -> frozenset[str]:
     """Discovery object paths that must be deleted rather than published.
 
-    Two very different reasons end up in this set.
+    Three very different reasons end up in this set.
 
     ``LEGACY_DISCOVERY_OBJECTS`` are the retired ``text/<dev_id>/tou_*``
     objects: nothing publishes them any more, and the retained copies the broker
@@ -246,10 +247,22 @@ def _removed_objects(dev_id: str) -> frozenset[str]:
 
     The consequence is deliberate: nothing calls ``switch/<dev_id>/set`` any
     more, so 开机/关机 through this entity is gone.
+
+    ``_maintenance_objects()`` - the three ``button`` rows - belong here for the
+    same reason as ``switch``, and they are the point of the whole set.  This
+    integration has no ``button`` platform, so those entities exist *only*
+    because Home Assistant's MQTT integration replays a retained config that
+    some earlier connection left behind; the device itself does not re-declare
+    any of them (measured over a 30 s window that covered a complete
+    ``attributes`` round trip).  Deleting on sight is what makes 「attributes 发布
+    后 Control 界面的实体被清除，并按后续上报的主题重建」 hold permanently: the
+    retained zombie is removed the moment it is delivered, so nothing can
+    resurrect the row on a restart, a reconnect or a protocol change.
     """
     return frozenset(
         {obj.format(dev_id=dev_id) for obj in LEGACY_DISCOVERY_OBJECTS}
         | {f"switch/{dev_id}"}
+        | _maintenance_objects(dev_id)
     )
 
 
@@ -298,17 +311,58 @@ def _capability_objects(dev_id: str) -> tuple[tuple[str, str], ...]:
     )
 
 
+def _maintenance_objects(dev_id: str) -> frozenset[str]:
+    """The ``button`` discovery objects this family must never show.
+
+    「维护」rows - 重启设备 / 恢复出厂 / 重置蓝牙PIN码 - are the only discovery
+    objects on the Control page that this integration cannot provide itself: it
+    has no ``button`` platform at all (``const.PLATFORMS``), so the entities can
+    only ever come from Home Assistant's own MQTT integration replaying a
+    retained config, which is what kept all three of them on screen for a device
+    that publishes none of their topics.
+
+    They are handled as **delete on sight** rather than by pruning, for the same
+    reason ``switch/<dev_id>`` is: the config only ever arrives as a retained
+    replay, so there is no live publish to compare against and no connection
+    marker that could prove the absence.  Answering every delivery with an empty
+    retained payload makes the removal immediate, and it survives a restart
+    because the replayed copy is deleted again.
+
+    Nothing is lost.  These are the three objects measured to be *absent* from a
+    live connection on this family (a 30 s window after ``attributes`` produced
+    no re-declaration of any of them), and the integration exposes the
+    maintenance actions it does support as services instead.
+    """
+    return frozenset(
+        {
+            f"button/{dev_id}/reboot",
+            f"button/{dev_id}/factory_reset",
+            f"button/{dev_id}/reset_ble_pin_code",
+        }
+    )
+
+
 def _legacy_node_ids(dev_id: str) -> tuple[str, ...]:
     """Other node ids the same physical unit published discovery under.
 
-    ``RMI-<SN>`` is the current scheme; some firmware builds registered the very
-    same unit as ``MI-<SN>``, and those retained configs recreate a second set
-    of entities on every Home Assistant start.  Only ids that keep the serial
-    intact are considered, so this can never reach another device.
+    ``dev_id`` is ``<prefix>-<SN>`` and the prefix is a **client** setting
+    (``const.py``: "the prefix is a user setting"), so the same hardware can be
+    registered under another family prefix and then keeps *two* complete sets of
+    retained configs on the broker, each rebuilt on every Home Assistant start.
+
+    Measured on a real unit: ``MSA-4162A0211FDE`` (micro inverter) also had a
+    full ``RMI-4162A0211FDE`` set - ``switch``, ``attributes``, ``event/state``
+    and all three ``button`` objects.  The earlier implementation only knew
+    ``RMI-`` -> ``MI-`` and therefore missed it.  Every variant is derived from
+    the **serial body**, which is identical across them, so this can never reach
+    another device.
     """
-    if dev_id.startswith("RMI-") and len(dev_id) > 4:
-        return (f"MI-{dev_id[4:]}",)
-    return ()
+    head, separator, body = dev_id.partition("-")
+    if not separator or not body:
+        return ()
+    return tuple(
+        f"{prefix}-{body}" for prefix in NODE_PREFIXES if prefix != head
+    )
 
 
 class FirmwareDiscoveryPatcher:
@@ -329,6 +383,11 @@ class FirmwareDiscoveryPatcher:
         self.dev_id = dev_id
         self._patches = _managed_patches(dev_id)
         self._removed = _removed_objects(dev_id)
+        # Every node id this unit may hold retained configs under: the current
+        # one plus the prefix variants derived from the same serial body.  Used
+        # both for the subscriptions below and for ``_is_removed``, so a ghost
+        # node's objects are recognised without another lookup table.
+        self._node_ids = (dev_id, *_legacy_node_ids(dev_id))
         self._unsubs: list[Callable[[], None]] = []
         # Discovery objects seen for this device.  Some capabilities have no
         # ``supported_topics`` entry at all (the multi phase output limit is one),
@@ -395,10 +454,10 @@ class FirmwareDiscoveryPatcher:
             return
 
         # Subscribe for every node id this unit has used: the current serial plus
-        # the retired ``MI-<SN>`` scheme some builds registered it under.  Without
-        # the retired ids those retained configs are invisible here, so their
-        # entities would be recreated on every start and never cleaned up.
-        node_ids = (self.dev_id, *_legacy_node_ids(self.dev_id))
+        # the prefix variants derived from the same serial body.  Without the
+        # ghost ids those retained configs are invisible here, so their entities
+        # would be recreated on every start and never cleaned up.
+        node_ids = self._node_ids
         topics: list[str] = []
         for node in node_ids:
             for pattern in FIRMWARE_DISCOVERY_TOPICS:
@@ -473,6 +532,34 @@ class FirmwareDiscoveryPatcher:
         for unsub in self._unsubs:
             unsub()
         self._unsubs.clear()
+
+    @callback
+    def _is_removed(self, path: str) -> bool:
+        """True when *path* names an object we delete on sight.
+
+        The set is built per node id, because the same physical unit can hold
+        retained configs under more than one prefix - measured: an entry named
+        ``MSA-4162A0211FDE`` also carried a full ``RMI-4162A0211FDE`` set.  Only
+        ``path in self._removed`` was checked before, so every object under the
+        ghost node slipped through and its entities came back on each start.
+
+        Matching is by **path shape**, with the node id taken from the path
+        itself and required to be one of this unit's own ids, so a path belonging
+        to another device can never match.
+        """
+        if path in self._removed:
+            return True
+        node = path.split("/")[1] if path.count("/") >= 1 else None
+        if node is None or node == self.dev_id:
+            return False
+        if node not in self._node_ids:
+            return False
+        # Re-test the same shape under this unit's own id: whatever we delete for
+        # the entry's serial is also deleted when the ghost node carries it.
+        component, _, rest = path.partition("/")
+        _, _, suffix = rest.partition("/")
+        candidate = f"{component}/{self.dev_id}" + (f"/{suffix}" if suffix else "")
+        return candidate in self._removed
 
     @callback
     def _report_object(self, path: str, live: bool) -> None:
@@ -556,8 +643,17 @@ class FirmwareDiscoveryPatcher:
         if text is None:
             return
 
-        if path in self._removed:
+        if self._is_removed(path):
             self.hass.async_create_task(self._async_remove(msg.topic))
+            return
+
+        # Only the entry's own node id may be patched and only it may justify a
+        # capability.  A ghost node's retained payload describes some earlier
+        # registration of this unit, so repairing it would keep that registration
+        # alive - the opposite of what the cleanup is for.  It is left to the
+        # prune, which deletes it once this connection has proven the unit links
+        # under its current id.
+        if _node_id(msg.topic) != self.dev_id:
             return
 
         self._report_object(path, live)
@@ -687,27 +783,52 @@ class FirmwareDiscoveryPatcher:
                 self._prune_pending = False
                 self.async_schedule_prune(source)
                 return
-            # Mark this connection as handled even when there is nothing to do,
-            # so an offline device cannot schedule a fresh pass on every tick.
-            self._pruned_session = session
             if not self._live_topics:
                 # Nothing was published live, so the device is not connected and
                 # every config here came from the broker's replay.  Absence of a
                 # live publish proves nothing about the device - deleting on it
                 # would wipe a working setup the moment it went offline.
+                #
+                # This must return **without** marking the session handled.  Doing
+                # so was a real bug: a connection whose evidence had not arrived
+                # inside ``PRUNE_DELAY_SECONDS`` was recorded as "already pruned",
+                # so the pass never ran again for that session and nothing was
+                # ever deleted - measured as zero occurrences of the "Pruned"
+                # summary across 40 000 log lines.  ``_prune_pending`` is cleared
+                # by the ``finally`` below, so the next coordinator tick
+                # reschedules and the pass retries until the burst arrives.
                 _LOGGER.debug(
-                    "No live discovery config seen for %s, skipping prune",
+                    "No live discovery config seen yet for %s, deferring prune",
                     self.dev_id,
                 )
                 return
 
+            # Mark this connection as handled only once the pass can actually act
+            # on its evidence, so an offline device cannot schedule a fresh pass
+            # on every tick while a connected one is never starved.
+            self._pruned_session = session
+
             # What the device itself announced this connection is the keep-set.
             live = set(self._live_topics)
-            # Only objects this integration has an opinion about may be deleted.
-            # Everything else on the discovery topic belongs to the firmware
-            # (``sensor/<SN>/soc``, ``sensor/<SN>/bat_p``, ...) and is none of our
-            # business - those entities are the device's own and must survive.
-            managed = {path for path, _ in _capability_objects(self.dev_id)}
+            # Only objects this integration has *decided to delete* may be
+            # deleted here.  This deliberately is NOT ``_capability_objects()``:
+            # that table is the capability proof list, and two of its entries -
+            # ``number/<dev_id>/power_ctrl`` and ``select/<dev_id>/ems_mode`` -
+            # are objects the firmware never re-declares live (measured: a 30 s
+            # window covering a whole ``attributes`` round trip published no
+            # ``/config`` for either).  Their retained payload IS their only
+            # source, so pruning on absence would delete them on the second
+            # connection and take 功率控制 and EMS模式 off the Control page.
+            #
+            # Everything already in ``_removed`` is deleted on sight by
+            # ``_is_removed()``, so this pass only has real work left to do for
+            # objects that never arrive at all; listing ``_removed`` here keeps
+            # it a harmless safety net instead of a foot-gun.  Anything else on
+            # the discovery topic belongs to the firmware
+            # (``sensor/<SN>/soc``, ``sensor/<SN>/bat_p``, ...) and is none of
+            # our business - those entities are the device's own and must
+            # survive.
+            managed = set(self._removed)
             retired_nodes = set(_legacy_node_ids(self.dev_id))
 
             stale: list[str] = []

@@ -55,13 +55,18 @@
  *                               # `tou_plan_status` - a micro inverter has no
  *                               # TOU feature at all, so it gets no row.
  *   show_log: true              # optional, default true; the MQTT log row
- *   show_factory_reset: true    # optional; the factory-reset row. Omitted, it
- *                               # follows the product id: protocol §29 declares
- *                               # the command for HiFlow / HiFlow Pro only, so a
- *                               # storage unit gets no row rather than a dead
- *                               # button.
- *   show_ble_pin_reset: true    # optional; the BLE PIN reset row (protocol
- *                               # §31), decided the same way as the row above.
+ *   show_factory_reset: true    # optional, **default false**. The three
+ *                               # 「维护」 rows - this one, `show_reboot` and
+ *                               # `show_ble_pin_reset` - are opt-in only. The
+ *                               # integration ships no `button` platform, so
+ *                               # those entities can only come from a retained
+ *                               # MQTT discovery config owned by another
+ *                               # integration, which is not proof that this
+ *                               # device supports the command. Set it to `true`
+ *                               # on a dashboard that really wants the row.
+ *   show_ble_pin_reset: true    # optional, **default false**; the BLE PIN
+ *                               # reset row (protocol §31).
+ *   show_reboot: true           # optional, **default false**; the reboot row.
  *   show_topics: true           # optional, default false; show the MQTT topic
  *                               # of every row (engineering detail)
  *   subtitle: false             # optional; hide the grey line under the title
@@ -2563,15 +2568,24 @@ function _hmControlRegister() {
         ? this._config.show_tou !== false
         : this._hasEntity("tou_plan_status", "sensor"));
       const showLog = this._config.show_log !== false;
-      const showFactoryReset = this._config.show_factory_reset !== undefined
-        ? this._config.show_factory_reset !== false
-        : this._hasEntity("factory_reset", "button");
-      const showBlePinReset = this._config.show_ble_pin_reset !== undefined
-        ? this._config.show_ble_pin_reset !== false
-        : this._hasEntity("reset_ble_pin_code", "button");
-      const showReboot = this._config.show_reboot !== undefined
-        ? this._config.show_reboot !== false
-        : this._hasEntity("reboot", "button");
+      /* The three 「维护」 rows default to OFF, and never to "does the entity
+         exist".
+         This integration ships no `button` platform at all (see `PLATFORMS`),
+         so a `button.<dev>_reboot` / `_factory_reset` / `_reset_ble_pin_code`
+         entity can only be Home Assistant's MQTT integration replaying a
+         *retained* discovery config that some earlier connection left on the
+         broker.  Asking `_hasEntity()` therefore reported "supported" for a
+         device that has no such topic at all, which is exactly how these three
+         rows stayed on the Control page of a plain-MQTT micro inverter.
+         `discovery_override` deletes those configs on sight now, but the check
+         itself was the bug, so the default no longer consults it: a leftover
+         config, a replayed zombie before the patcher runs, or a firmware that
+         starts re-declaring the objects must not be able to put the rows back.
+         A dashboard that really wants one can still opt in with an explicit
+         `show_reboot: true` (same for the other two). */
+      const showFactoryReset = this._config.show_factory_reset === true;
+      const showBlePinReset = this._config.show_ble_pin_reset === true;
+      const showReboot = this._config.show_reboot === true;
       /* The power switch is the on/off control of the unit and is offered on
          every family that declares `switch_ctrl` - which is all of them.  A
          grid-tied micro inverter does answer `switch/<dev>/set`, so the row is
