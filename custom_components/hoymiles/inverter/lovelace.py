@@ -402,7 +402,7 @@ _ROLE_SYSTEM_KEY = "g2_role_system_view"
 #                  :func:`_migrate_device_alarm_columns` and
 #                  :func:`_migrate_system_tile_stack`.
 _LAYOUT_KEY = "g2_layout"
-_LAYOUT_VERSION = 43
+_LAYOUT_VERSION = 44
 
 # The view titles an earlier release wrote.  Used together with the absence of
 # ``icon`` / ``max_columns`` as the fingerprint of an untouched old dashboard, so
@@ -2000,12 +2000,18 @@ def _migrate_control_cards(config: dict[str, Any], dev_id: str) -> bool:
         if card.get("show_switch") is False:
             card.pop("show_switch", None)
             changed = True
-        # The 「维护」 rows are pinned off too (see ``_LAYOUT_VERSION`` 43).  They
-        # are written only where still absent, so a dashboard that deliberately
-        # re-enabled one keeps it.
+        # The 「维护」 rows are no longer pinned off (see ``_LAYOUT_VERSION`` 44).
+        # Revision 43 wrote ``show_reboot`` / ``show_factory_reset`` /
+        # ``show_ble_pin_reset`` as a hard ``False``, which hid three controls
+        # that some units really do announce live.  The card now decides by
+        # asking whether the entity exists, so the pins are **removed** and the
+        # entity test takes over.  Only the exact ``False`` this integration
+        # wrote is dropped; a dashboard edited to ``true`` keeps it, and a
+        # user-set ``false`` is indistinguishable from the injected one, so it
+        # is dropped too and can be set again from the dashboard editor.
         for key in ("show_reboot", "show_factory_reset", "show_ble_pin_reset"):
-            if key not in card:
-                card[key] = False
+            if card.get(key) is False:
+                card.pop(key, None)
                 changed = True
 
     return changed
@@ -4847,25 +4853,23 @@ def _build_inverter_views(
                             # from an older build cannot bring the button back.
                             "show_tou": False,
                             # The three 「维护」 rows - 重启设备 / 恢复出厂 /
-                            # 重置蓝牙PIN码 - are pinned off for the same reason
-                            # and one more: this integration has no `button`
-                            # platform at all (`const.PLATFORMS`), so a `button`
-                            # entity on this page can only ever be Home
-                            # Assistant's MQTT integration replaying a retained
-                            # discovery config. The control card decided those
-                            # rows by asking whether such an entity existed,
-                            # which made a zombie config from an earlier
-                            # connection enough to render them permanently.
+                            # 重置蓝牙PIN码 - are **not** pinned here (rev. 44).
+                            # Revision 43 pinned them off because this
+                            # integration has no `button` platform at all
+                            # (`const.PLATFORMS`), so a `button` entity can only
+                            # come from Home Assistant's MQTT integration
+                            # mirroring the firmware's discovery object - and a
+                            # zombie config from an earlier connection was
+                            # enough to render the rows forever.
                             #
-                            # `discovery_override` now deletes those configs on
-                            # sight, so the registry rows disappear on the next
-                            # restart. These pins are the second layer: even if a
-                            # future firmware starts re-declaring the objects,
-                            # the page stays clean because the decision no longer
-                            # depends on what the broker happens to hold.
-                            "show_reboot": False,
-                            "show_factory_reset": False,
-                            "show_ble_pin_reset": False,
+                            # Pinning them turned out to hide working controls:
+                            # `discovery_override` now withdraws only the copies
+                            # that arrived as a retained replay and keeps the
+                            # ones the current connection announced live, so the
+                            # entity test is once again the correct question to
+                            # ask. Omitting the pins lets the card fall back to
+                            # it - see `_migrate_control_cards`, which removes the
+                            # stale `False` from a stored dashboard.
                             # The power switch is the on/off control of the unit
                             # and is generated normally: a grid-tied micro
                             # inverter declares `switch_ctrl` too, and rev. 40 -

@@ -2568,24 +2568,34 @@ function _hmControlRegister() {
         ? this._config.show_tou !== false
         : this._hasEntity("tou_plan_status", "sensor"));
       const showLog = this._config.show_log !== false;
-      /* The three 「维护」 rows default to OFF, and never to "does the entity
-         exist".
-         This integration ships no `button` platform at all (see `PLATFORMS`),
-         so a `button.<dev>_reboot` / `_factory_reset` / `_reset_ble_pin_code`
-         entity can only be Home Assistant's MQTT integration replaying a
-         *retained* discovery config that some earlier connection left on the
-         broker.  Asking `_hasEntity()` therefore reported "supported" for a
-         device that has no such topic at all, which is exactly how these three
-         rows stayed on the Control page of a plain-MQTT micro inverter.
-         `discovery_override` deletes those configs on sight now, but the check
-         itself was the bug, so the default no longer consults it: a leftover
-         config, a replayed zombie before the patcher runs, or a firmware that
-         starts re-declaring the objects must not be able to put the rows back.
-         A dashboard that really wants one can still opt in with an explicit
-         `show_reboot: true` (same for the other two). */
-      const showFactoryReset = this._config.show_factory_reset === true;
-      const showBlePinReset = this._config.show_ble_pin_reset === true;
-      const showReboot = this._config.show_reboot === true;
+      /* The three 「维护」 rows - 重启设备 / 恢复出厂 / 重置蓝牙PIN码 - ask
+         whether the entity exists, like every other optional row.
+
+         This integration ships no `button` platform (see `PLATFORMS`), so such
+         an entity can only be Home Assistant's MQTT integration mirroring the
+         firmware's `button/<dev>/<object>/config` discovery object.  The
+         question is therefore "did the device declare it?", and
+         `discovery_override` is what decides which declarations count: a
+         config announced **live on the current connection** is kept and gets an
+         entity, while one the broker only replayed from an earlier connection
+         is withdrawn again.  So the entity exists exactly when the unit really
+         implements the action, and `_hasEntity()` is the right test.
+
+         An earlier build pinned these three to `false` for that same reason and
+         overreached: units that do announce the objects live (measured - the
+         same serial declares none over plain MQTT and all three over MQTTS)
+         lost three working controls.  The pins are only an override now: an
+         explicit `show_reboot: true` / `false` in the dashboard wins, otherwise
+         the entity decides. */
+      const showFactoryReset = this._config.show_factory_reset !== undefined
+        ? this._config.show_factory_reset !== false
+        : this._hasEntity("factory_reset", "button");
+      const showBlePinReset = this._config.show_ble_pin_reset !== undefined
+        ? this._config.show_ble_pin_reset !== false
+        : this._hasEntity("reset_ble_pin_code", "button");
+      const showReboot = this._config.show_reboot !== undefined
+        ? this._config.show_reboot !== false
+        : this._hasEntity("reboot", "button");
       /* The power switch is the on/off control of the unit and is offered on
          every family that declares `switch_ctrl` - which is all of them.  A
          grid-tied micro inverter does answer `switch/<dev>/set`, so the row is
