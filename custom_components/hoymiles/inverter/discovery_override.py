@@ -72,6 +72,7 @@ import time
 from typing import Any, Callable
 
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers import entity_registry as er
 
 from . import mqtt_util
 from .const import (
@@ -342,6 +343,24 @@ def _maintenance_objects(dev_id: str) -> frozenset[str]:
     )
 
 
+def _removed_unique_suffixes() -> tuple[str, ...]:
+    """``unique_id`` suffixes of the objects this family deletes on sight.
+
+    The MQTT integration derives ``unique_id`` from the discovery path by joining
+    the node and the object with ``_`` (``button/<dev>/reboot/config`` ->
+    ``<dev>_reboot``, ``switch/<dev>/config`` -> ``<dev>_config``), and that is
+    what the registry rows of the zombies are keyed by - not the entity id, which
+    the user may rename.
+    """
+    return (
+        "reboot",
+        "factory_reset",
+        "reset_ble_pin_code",
+        "reset_ble_pin",
+        "config",
+    )
+
+
 def _legacy_node_ids(dev_id: str) -> tuple[str, ...]:
     """Other node ids the same physical unit published discovery under.
 
@@ -486,6 +505,58 @@ class FirmwareDiscoveryPatcher:
             1,
         )
         self._unsubs.append(unsub)
+
+        # Drop the registry rows of the objects we never want.
+        #
+        # Delete-on-sight alone leaves a hole that is easy to hit in the field:
+        # it can only act on a **delivered** message, and the broker only
+        # replays what it still retains.  Once the retained copy is gone -
+        # withdrawn by the firmware, cleared by an earlier prune, or lost with
+        # the broker's database - nothing is ever delivered again, so the
+        # entity Home Assistant already created for it stays in the registry
+        # forever, permanently ``unavailable``, with no state topic and no way
+        # for any later publish to clear it.  Measured on this install:
+        # ``RMI-4162A02ABFB5`` kept 重启设备 / 恢复出厂 / 重置蓝牙PIN码 for
+        # exactly that reason - a broker-wide subscription confirmed there was
+        # no ``button`` topic left for it to answer.
+        self._purge_orphan_entities()
+
+    @callback
+    def _purge_orphan_entities(self) -> None:
+        """Drop registry rows for the objects this family never shows.
+
+        The MQTT integration normally removes a row itself when the discovery
+        config is withdrawn, and that path is what the delete-on-sight publish
+        drives.  This is the fallback for when there is no config left to
+        withdraw: without it the row survives every restart and the Control page
+        keeps rendering 重启设备 / 恢复出厂 / 重置蓝牙PIN码 for a device that
+        publishes none of their topics.
+
+        Only rows the **MQTT** integration created are touched, and only for
+        ``button`` / ``switch``, matched by ``unique_id``.  This family has no
+        ``button`` platform of its own, so nothing this integration created can
+        ever match; ``switch`` is included because ``switch/<dev>`` (设备开关) is
+        deleted for the same reason as the buttons.
+        """
+        registry = er.async_get(self.hass)
+        wanted = {
+            f"{node}_{suffix}"
+            for node in self._node_ids
+            for suffix in _removed_unique_suffixes()
+        }
+        domains = {"button", "switch"}
+        dropped = 0
+        for entry in list(registry.entities.values()):
+            if entry.platform != "mqtt" or entry.domain not in domains:
+                continue
+            if entry.unique_id not in wanted:
+                continue
+            registry.async_remove(entry.entity_id)
+            dropped += 1
+        if dropped:
+            _LOGGER.warning(
+                "Removed %d orphaned MQTT entities for %s", dropped, self.dev_id
+            )
 
     @callback
     def _on_attributes_message(self, msg: Any) -> None:
