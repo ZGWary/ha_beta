@@ -128,28 +128,25 @@ OWN_PUBLISH_GRACE_SECONDS: float = 10.0
 # asymmetry says to wait.  ``2`` tolerates one short round.
 PRUNE_CONFIRMATIONS: int = 2
 
-# How long after a live ``attributes`` the "did this connection re-declare it?"
-# pass waits before it acts.  Measured on four units: the device answers the
-# online notice by re-declaring ``number`` / ``select`` / ``button`` objects
-# within **1.5 s** of the marker (last discovery config at +0.69 / +1.44 /
-# +0.81 / +0.78 s), and a second capture puts the first one at +37 ms.  Six
-# seconds is four times that tail, and it sits comfortably inside
-# ``PRUNE_DELAY_SECONDS`` so the two passes never fight over the same evidence.
-REBUILD_WINDOW_SECONDS: float = 6.0
-
-# Objects measured to be re-declared **live on every connection**.  They are the
-# seed of ``_live_ever``, so the rebuild rule can act on the very first
-# connection instead of waiting for a second one to prove the behaviour.
+# A live ``attributes`` means one thing: **a new connection, and the Control page
+# currently offers what the previous one declared**.  The answer is an immediate
+# one, not a delayed comparison.  The page is emptied the moment the marker
+# arrives and refilled only by the objects the device publishes afterwards, which
+# is exactly the sequence the firmware produces on the wire and the only one that
+# survives an MQTT/MQTTS hand-over - the two links genuinely carry different
+# object sets, so anything kept from the old link would be a lie.
 #
-# Only the 「维护」 buttons are seeded.  ``power_ctrl`` / ``ems_mode`` /
-# ``output_power`` are deliberately left out: one capture shows them re-declared
-# live three times in a row, and an earlier measurement covering a whole
-# ``attributes`` round trip shows them never re-declared at all, so the two
-# firmware families disagree.  Those three join ``_live_ever`` the first time a
-# connection is *seen* re-declaring them, which makes the decision follow the
-# hardware in front of us instead of a guess that would either delete a working
-# 功率控制 row or leave a dead one on the page.
-REBUILD_SEED: Final = frozenset({"reboot", "factory_reset", "reset_ble_pin_code"})
+# The clear is one empty retained payload per object: that is the documented way
+# to delete a discovery config, and Home Assistant's MQTT integration removes the
+# entity together with it.  The device's next publish of the same config creates
+# a fresh entity, so nothing here has to call ``async_remove`` or know about the
+# registry.
+#
+# Waiting for a window before acting was tried and rejected: it shows stale rows
+# for the length of the window, and it still loses the race it was meant to win -
+# a config that arrives *while* the clear is in flight is created and then deleted
+# again.  ``_reset_payloads`` repairs that one unavoidable race by replaying the
+# device's own payload after the clear, which is why no window is needed.
 
 # The 「维护」 ``button`` objects, by their discovery object name.  Shared by the
 # delete decision (``_maintenance_suffix``) and the keep decision
@@ -356,10 +353,14 @@ def _maintenance_objects(dev_id: str) -> frozenset[str]:
       serial (``4161A0209FF6``) declares *no* button object when it links over
       plain MQTT and *all three* when it links over MQTTS.  Treating the plain
       link as the only truth used to hide three working controls.
-    * **absent** from a connection that did publish live - decided by
-      :meth:`_async_prune` behind ``PRUNE_CONFIRMATIONS`` successive misses, the
-      same way every other pruned object is decided.  :meth:`_purge_orphan_entities`
-      then drops the registry row that the withdrawn config leaves behind.
+    * **not** announced by the connection that just announced itself - the live
+      ``attributes`` marker empties the whole Control page, these three included
+      (:meth:`_async_reset_control_page`), and only a config the device publishes
+      afterwards brings a row back.  That is what keeps an MQTT/MQTTS switch
+      honest: the two links carry different object sets.
+    * the **registry row** of an object that never comes back is dropped by
+      :meth:`_purge_orphan_entities`, which the prune calls with the live
+      evidence in hand.
 
     The retained flag alone is **not** the signal - the broker replays retained
     configs to every new subscriber, so a unit that published the objects live
@@ -510,20 +511,14 @@ class FirmwareDiscoveryPatcher:
         # parked in ``asyncio.sleep`` is what Home Assistant reports as "was
         # still running after final writes shutdown stage".
         self._prune_task: asyncio.Task[None] | None = None
-        # Topics this process has **ever** seen the device re-declare live, i.e.
-        # the objects whose existence is genuinely re-proved on each connection.
-        # Only these may be withdrawn because a connection left them out: for
-        # anything else the retained payload is the only source there is, and
-        # deleting it on absence would take a working entity off the page.  See
-        # ``REBUILD_SEED`` for why the set starts non-empty.
-        self._live_ever: set[str] = {
-            f"{DISCOVERY_PREFIX}/button/{dev_id}/{suffix}/config"
-            for suffix in REBUILD_SEED
-        }
-        # The rebuild pass that is still inside ``REBUILD_WINDOW_SECONDS``.  A
-        # second ``attributes`` replaces it: only the newest connection's
-        # evidence may decide what goes, exactly like ``_prune_task``.
-        self._rebuild_task: asyncio.Task[None] | None = None
+        # The clear-and-refill pass announced by a live ``attributes``: the pass
+        # itself, the topics it empties, whether it is still running, and the
+        # live payloads that arrived while it was running.  See
+        # ``_on_attributes_message`` and ``_async_reset_control_page``.
+        self._reset_task: asyncio.Task[None] | None = None
+        self._resetting: bool = False
+        self._reset_topics: frozenset[str] = frozenset()
+        self._reset_payloads: dict[str, str] = {}
 
     @callback
     def async_cancel_prune(self) -> None:
@@ -537,14 +532,23 @@ class FirmwareDiscoveryPatcher:
             self._prune_task.cancel()
             self._prune_task = None
         self._prune_pending = False
-        self._cancel_rebuild()
+        self._cancel_reset()
 
     @callback
-    def _cancel_rebuild(self) -> None:
-        """Cancel a pending rebuild pass; safe to call at any time."""
-        if self._rebuild_task is not None:
-            self._rebuild_task.cancel()
-            self._rebuild_task = None
+    def _cancel_reset(self) -> None:
+        """Cancel a pending clear pass; safe to call at any time.
+
+        The recorded payloads are dropped with it: a cancelling connection is
+        either a newer ``attributes`` (whose own devices will re-declare
+        everything they still have) or a shutdown, so replaying the old link's
+        objects would put rows back that nobody asked for.
+        """
+        if self._reset_task is not None:
+            self._reset_task.cancel()
+            self._reset_task = None
+        self._resetting = False
+        self._reset_topics = frozenset()
+        self._reset_payloads.clear()
 
     async def async_setup(self) -> None:
         """Subscribe to the discovery topics of this device.
@@ -698,9 +702,9 @@ class FirmwareDiscoveryPatcher:
         ``power_ctrl`` and ``output_power`` - measured as 7 objects down to 2.
 
         Clearing the sets is not enough to make the page follow the device,
-        though, and that is what :meth:`_async_rebuild` is for: the objects this
-        marker does not get re-declared have to be withdrawn as well, or the
-        Control page keeps offering rows whose topics nobody publishes any more.
+        though: the rows the previous connection justified have to go as well.
+        :meth:`_async_reset_control_page` empties them immediately, which is the
+        behaviour this marker exists for.
         """
         if getattr(msg, "retain", True) is not False:
             return
@@ -710,85 +714,120 @@ class FirmwareDiscoveryPatcher:
             "New connection announced on %s; object report and keep sets reset",
             msg.topic,
         )
-        # The newest connection owns the decision, so a pass still sleeping from
-        # the previous one is replaced rather than left to run on stale evidence.
-        self._cancel_rebuild()
-        self._rebuild_task = self.hass.async_create_task(
-            self._async_rebuild(),
-            f"{DISCOVERY_PREFIX} rebuild {self.dev_id} page from what it publishes",
+
+        # Everything that happens next is installed **synchronously**, before the
+        # task gets a chance to yield: a config the device publishes while the
+        # clear is in flight must be recorded (``_reset_payloads``) instead of
+        # being deleted by a clear that has no way to bring it back.
+        self._cancel_reset()
+        targets = frozenset(
+            f"{DISCOVERY_PREFIX}/{path}/config"
+            for path, _capability in _capability_objects(self.dev_id)
+            if path not in self._removed
+        )
+        self._reset_topics = targets
+        self._reset_payloads = {}
+        self._resetting = True
+        self._reset_task = self.hass.async_create_task(
+            self._async_reset_control_page(targets),
+            f"{DISCOVERY_PREFIX} clear {self.dev_id} control page",
         )
 
-    async def _async_rebuild(self) -> None:
-        """Withdraw the control objects this connection did not re-declare.
+    async def _async_reset_control_page(self, targets: frozenset[str]) -> None:
+        """Empty the Control page, then keep only what the device re-declares.
 
-        ``attributes`` means "everything on the page right now was justified by
-        the *previous* connection".  The device then re-emits its own object set
-        within ~1.5 s, so after ``REBUILD_WINDOW_SECONDS`` the answer is known:
-        an object that came back is one this connection really re-declared, and
-        an object that stayed silent is one the firmware no longer has.
+        A live ``attributes`` is the firmware saying "new connection".  The
+        Control page is a mirror of *one* connection's objects, so it is emptied
+        right away: every object in *targets* loses its retained config, and Home
+        Assistant's MQTT integration removes the entity together with it.  The
+        device then publishes its own set, and each config that arrives creates a
+        fresh entity - the page fills up in exactly the order the firmware talks,
+        which is what makes an MQTT -> MQTTS switch visible instead of a stale
+        mixture of both links.
 
-        Only objects whose existence this process has *seen* being re-declared
-        live are withdrawn (``_live_ever``).  For everything else the retained
-        payload is the only source, and deleting it would take a working Control
-        row away for good - the asymmetry is the same one behind
-        ``PRUNE_CONFIRMATIONS``.
+        The one race this cannot avoid is a config that arrives **while** the
+        clear is running: Home Assistant creates the entity, the empty payload we
+        had already published deletes it again, and the device has no reason to
+        publish it a second time.  ``_reset_payloads`` holds those payloads, and
+        they are replayed here once the clear is finished, so a working control
+        can never be lost to the ordering.
 
-        The withdrawal is a retained empty payload, which is also what removes
-        the registry row: Home Assistant's MQTT integration drops the entity the
-        moment its discovery config is withdrawn.  A topic the device *does*
-        re-publish rebuilds its entity by itself, so the page empties and fills
-        again without this module ever calling ``async_remove``.
+        ``switch`` is excluded: it lives in ``_removed`` and is answered with an
+        empty payload on every publish, so withdrawing it here would only
+        duplicate that publish.
         """
         try:
-            await asyncio.sleep(REBUILD_WINDOW_SECONDS)
-            live = set(self._live_topics)
-            if not live:
-                # Nothing was published live, so the device is not talking to us
-                # and this marker was the broker's replay of an old connection.
-                # Absence of a publish proves nothing here.
-                _LOGGER.debug(
-                    "No live object after attributes on %s, skipping rebuild",
-                    self.dev_id,
-                )
-                return
-
-            # Remember what this connection re-declared, so a firmware family that
-            # does re-publish 功率控制 joins the rule from the next connection on.
-            self._live_ever |= live
-
-            withdrawn: list[str] = []
-            for path, _capability in _capability_objects(self.dev_id):
-                if path in self._removed:
-                    # Delete-on-sight already owns these; withdrawing here would
-                    # only duplicate the publish.
-                    continue
-                topic = f"{DISCOVERY_PREFIX}/{path}/config"
-                if topic in live or topic not in self._live_ever:
-                    continue
-                withdrawn.append(topic)
-
-            for topic in withdrawn:
+            for topic in sorted(targets):
                 await self._async_withdraw(topic)
 
-            if withdrawn:
+            payloads = self._reset_payloads
+            self._reset_payloads = {}
+            self._resetting = False
+            for topic, text in sorted(payloads.items()):
+                await self._async_readd_config(topic, text)
+
+            if targets:
                 _LOGGER.warning(
-                    "Withdrew %d object(s) %s did not re-declare on this "
-                    "connection (it published live: %s)",
-                    len(withdrawn),
+                    "Cleared %d Control object(s) of %s on its new connection; "
+                    "%d of them were re-declared while clearing and restored",
+                    len(targets),
                     self.dev_id,
-                    ", ".join(sorted(live)),
+                    len(payloads),
                 )
         except asyncio.CancelledError:
             raise
-        except Exception:  # noqa: BLE001 - a rebuild is never worth breaking setup
-            _LOGGER.debug("Rebuilding the object report failed", exc_info=True)
+        except Exception:  # noqa: BLE001 - clearing is never worth breaking setup
+            _LOGGER.debug("Clearing the Control page failed", exc_info=True)
         finally:
-            # Only clear the slot if it is still *this* pass.  A reconnect
-            # replaces the task, and the cancelled one finishing afterwards must
-            # not drop the reference to its successor - that would leave a
-            # sleeping task nothing can cancel at unload.
-            if self._rebuild_task is asyncio.current_task():
-                self._rebuild_task = None
+            # Only clear the state if it is still *this* pass.  A newer
+            # ``attributes`` replaces the task, and the cancelled one finishing
+            # afterwards must not drop the reference to its successor - that
+            # would leave a task nothing can cancel at unload, and it would also
+            # wipe the topic set the newer pass is using.
+            if self._reset_task is asyncio.current_task():
+                self._reset_task = None
+                self._resetting = False
+                self._reset_topics = frozenset()
+
+    async def _async_readd_config(self, topic: str, text: str) -> None:
+        """Restore a config the device published while the page was cleared.
+
+        The payload is the device's own, re-rendered through the same patches the
+        normal path applies, so a restored entity is indistinguishable from one
+        that simply arrived after the clear.
+        """
+        path = _object_path(topic)
+        if path is None:
+            return
+        try:
+            payload = json.loads(text)
+        except (ValueError, TypeError):
+            return
+        if not isinstance(payload, dict):
+            return
+
+        patch = self._patches.get(path)
+        if patch is not None:
+            patch(self.dev_id, payload)
+        _patch_availability(self.dev_id, payload)
+
+        rendered = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+        self._mark_own_publish(topic)
+        try:
+            await mqtt_util.async_publish(
+                self.hass, topic, rendered, qos=1, retain=True
+            )
+        except Exception:  # noqa: BLE001 - never break the entry on a publish error
+            self._own_publishes.pop(topic, None)
+            _LOGGER.warning(
+                "Unable to restore discovery config on %s", topic, exc_info=True
+            )
+            return
+
+        # The device really did publish it on this connection, so the prune must
+        # count it as evidence rather than as a leftover.
+        self._live_topics.add(topic)
+        _LOGGER.debug("Restored discovery config on %s after the clear", topic)
 
     @callback
     def async_shutdown(self) -> None:
@@ -814,7 +853,8 @@ class FirmwareDiscoveryPatcher:
         The 「维护」 buttons are **not** covered here - see
         :meth:`_is_stale_maintenance`, which only withdraws the copy a *retired*
         node id left behind; whether the current node's copy stays is decided by
-        the prune, on live evidence.
+        :meth:`_async_reset_control_page`, which empties the page on every live
+        ``attributes`` and lets the device's own publishes rebuild it.
         """
         if path in self._removed:
             return True
@@ -929,6 +969,16 @@ class FirmwareDiscoveryPatcher:
         # something new.  Only the second may justify an entity.
         live = getattr(msg, "retain", True) is False
         text = mqtt_util.payload_to_text(msg.payload)
+        if live and text is not None and self._resetting and msg.topic in self._reset_topics:
+            # A config that arrived while the page was being cleared.  Home
+            # Assistant is creating the entity for it and the empty payload the
+            # clear already published is about to delete it again, so the
+            # device's own text is kept here and replayed when the clear is
+            # done - see ``_async_reset_control_page``.  Recorded **before** the
+            # own-publish test on purpose: our own echo is a valid config too
+            # and restoring it is harmless, while missing a real one costs a
+            # working row until the next connection.
+            self._reset_payloads[msg.topic] = text
         if live and self._is_own_publish(msg.topic):
             # The echo of a payload this integration wrote.  It says nothing
             # about what the device implements, so it is neither proof of a
@@ -950,13 +1000,6 @@ class FirmwareDiscoveryPatcher:
             return
         if live:
             self._live_topics.add(msg.topic)
-            # A genuine device publish, not our own echo (that branch returned
-            # above).  It proves the firmware re-declares this object on a
-            # connection, which is what allows :meth:`_async_rebuild` to withdraw
-            # it later on silence.  Deliberately not fed by the echo: the patched
-            # copy we write is our payload, not the device's promise to send it
-            # again.
-            self._live_ever.add(msg.topic)
 
         # An empty payload is how a retained config gets deleted - either by us
         # a moment ago or by somebody else.  Nothing left to do, and skipping
@@ -1060,12 +1103,12 @@ class FirmwareDiscoveryPatcher:
         _LOGGER.warning("Removed stale MQTT discovery config on %s", topic)
 
     async def _async_withdraw(self, topic: str) -> None:
-        """Withdraw a config a connection failed to re-declare, and forget it.
+        """Withdraw a config the page clear is emptying.
 
         Same mechanism as :meth:`_async_remove` - an empty retained payload is
         what deletes a discovery object, and Home Assistant's MQTT integration
         removes the entity with it - but at ``INFO``: a reconnect legitimately
-        withdraws and rebuilds these rows, so ``WARNING`` per object would read
+        empties and rebuilds these rows, so ``WARNING`` per object would read
         like a fault on a unit that is working exactly as intended.  The caller
         logs the summary line instead.
         """
@@ -1079,7 +1122,6 @@ class FirmwareDiscoveryPatcher:
             )
             return
 
-        self._live_ever.discard(topic)
         _LOGGER.info("Withdrew MQTT discovery config on %s", topic)
 
     # ------------------------------------------------------------------
@@ -1172,13 +1214,12 @@ class FirmwareDiscoveryPatcher:
             self._purge_orphan_entities(live)
             # Only objects this integration has *decided to delete* may be
             # deleted here.  This deliberately is NOT ``_capability_objects()``:
-            # that table is the capability proof list, and two of its entries -
-            # ``number/<dev_id>/power_ctrl`` and ``select/<dev_id>/ems_mode`` -
-            # are objects the firmware never re-declares live (measured: a 30 s
-            # window covering a whole ``attributes`` round trip published no
-            # ``/config`` for either).  Their retained payload IS their only
-            # source, so pruning on absence would delete them on the second
-            # connection and take 功率控制 and EMS模式 off the Control page.
+            # those are the Control-page objects, and their fate is decided
+            # instantly by ``_async_reset_control_page`` on every live
+            # ``attributes`` - a row the newest connection did not re-declare is
+            # already gone long before this pass runs.  Repeating that decision
+            # here would delete on *silence* instead of on a marker, and silence
+            # is exactly what an offline or slow unit looks like.
             #
             # Everything already in ``_removed`` is deleted on sight by
             # ``_is_removed()``, so this pass only has real work left to do for
